@@ -632,10 +632,21 @@ export default function PlanningPoker() {
   // Event handlers
   // ─────────────────────────────────────────────────────────
 
-  const handleJoin = (e) => {
+  const handleJoin = async (e) => {
     e.preventDefault();
     const name = nameInput.trim();
     if (!name) return;
+
+    // If joining via invite link, ensure we have the latest room data before proceeding
+    if (roomIdRef.current && cloudEnabled()) {
+      setLoadingRoom(true);
+      try {
+        const data = await cloudPull(roomIdRef.current);
+        if (data) applyRoomData(data);
+      } catch (_) { /* ignore */ } finally {
+        setLoadingRoom(false);
+      }
+    }
 
     const sess = store.get(KEYS.SESSION);
     if (sess) {
@@ -646,6 +657,7 @@ export default function PlanningPoker() {
     }
 
     store.set(KEYS.heartbeat(name), Date.now());
+    loadState();
     setUserName(name);
   };
 
@@ -1007,20 +1019,41 @@ export default function PlanningPoker() {
           <div className="w-16 h-16 bg-gray-700 rounded-2xl flex items-center justify-center mx-auto mb-5">
             <Users size={32} className="text-gray-400" />
           </div>
-          <h2 className="text-2xl font-bold mb-2">No Active Session</h2>
-          <p className={`${muted} text-sm mb-6`}>
-            Welcome, <strong>{userName}</strong>! Create a new session or wait
-            for the facilitator to set one up.
-          </p>
+          {roomId ? (
+            <>
+              <h2 className="text-2xl font-bold mb-2">Waiting for Session</h2>
+              <p className={`${muted} text-sm mb-6`}>
+                Welcome, <strong>{userName}</strong>! The facilitator hasn&apos;t
+                started a session yet. Hang tight or refresh to check.
+              </p>
+            </>
+          ) : (
+            <>
+              <h2 className="text-2xl font-bold mb-2">No Active Session</h2>
+              <p className={`${muted} text-sm mb-6`}>
+                Welcome, <strong>{userName}</strong>! Create a new session or wait
+                for the facilitator to set one up.
+              </p>
+            </>
+          )}
+          {!roomId && (
+            <button
+              onClick={() => setSetupMode(true)}
+              className="w-full bg-blue-600 hover:bg-blue-700 text-white py-3 rounded-xl font-semibold transition-colors flex items-center justify-center gap-2 mb-3"
+            >
+              <Plus size={18} />
+              Create Session
+            </button>
+          )}
           <button
-            onClick={() => setSetupMode(true)}
-            className="w-full bg-blue-600 hover:bg-blue-700 text-white py-3 rounded-xl font-semibold transition-colors flex items-center justify-center gap-2 mb-3"
-          >
-            <Plus size={18} />
-            Create Session
-          </button>
-          <button
-            onClick={() => { loadState(); showToast('Checking for sessions…'); }}
+            onClick={async () => {
+              if (roomId && cloudEnabled()) {
+                const data = await cloudPull(roomId);
+                if (data) applyRoomData(data);
+              }
+              loadState();
+              showToast('Checking for sessions…');
+            }}
             className={`w-full border ${divider} py-3 rounded-xl font-semibold transition-colors flex items-center justify-center gap-2 ${muted} hover:bg-gray-700/50`}
           >
             <RefreshCw size={18} />
