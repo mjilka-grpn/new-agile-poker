@@ -11,6 +11,7 @@ import {
   cloudSet,
   cloudPull,
   cloudDelete,
+  cloudSubscribe,
 } from './cloudSync.js';
 import {
   Users,
@@ -503,12 +504,22 @@ export default function PlanningPoker() {
   }, [loadingRoom, loadState]);
 
   // ─────────────────────────────────────────────────────────
-  // Polling + heartbeat
+  // Realtime subscription + polling fallback + heartbeat
   // ─────────────────────────────────────────────────────────
 
   useEffect(() => {
     if (!userName) return;
 
+    // Realtime: fires immediately whenever DB changes
+    let unsubscribe = () => {};
+    if (roomIdRef.current && cloudEnabled()) {
+      unsubscribe = cloudSubscribe(roomIdRef.current, (data) => {
+        applyRoomData(data);
+        loadState();
+      });
+    }
+
+    // Polling fallback (less frequent now that Realtime covers most updates)
     pollRef.current = setInterval(async () => {
       setSyncing(true);
       if (roomIdRef.current && cloudEnabled()) {
@@ -527,6 +538,7 @@ export default function PlanningPoker() {
     store.set(KEYS.heartbeat(userName), Date.now());
 
     return () => {
+      unsubscribe();
       clearInterval(pollRef.current);
       clearInterval(heartbeatRef.current);
     };
