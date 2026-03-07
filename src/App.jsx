@@ -1160,6 +1160,18 @@ export default function PlanningPoker() {
                 );
               })}
             </div>
+            {roomId && (
+              <div className={`px-3 pb-3 border-t ${divider} pt-3`}>
+                <button
+                  onClick={handleCopyJoinInfo}
+                  className="w-full flex items-center justify-center gap-2 text-xs py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-medium transition-colors"
+                >
+                  <Share2 size={13} />
+                  Invite teammates
+                </button>
+                <p className={`text-xs text-center mt-1.5 ${muted} font-mono`}>{roomId}</p>
+              </div>
+            )}
           </div>
         </aside>
 
