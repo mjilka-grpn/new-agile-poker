@@ -33,6 +33,7 @@ jobs:
       - run: npm run build
         env:
           VITE_BASE_URL: /new-agile-poker/
+          VITE_FIREBASE_DB_URL: ${{ secrets.VITE_FIREBASE_DB_URL }}
 
       - uses: actions/configure-pages@v4
 

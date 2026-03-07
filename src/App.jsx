@@ -6,6 +6,13 @@ import React, {
   useMemo,
 } from 'react';
 import {
+  isEnabled as cloudEnabled,
+  generateRoomId,
+  cloudSet,
+  cloudPull,
+  cloudDelete,
+} from './cloudSync.js';
+import {
   Users,
   RefreshCw,
   CheckCircle,
@@ -36,6 +43,8 @@ import {
 // ─────────────────────────────────────────────────────────────
 
 const store = {
+  _roomId: null,
+  setRoom(id) { this._roomId = id; },
   get(key) {
     try {
       if (typeof window !== 'undefined' && window.storage?.get) {
@@ -48,7 +57,8 @@ const store = {
       return null;
     }
   },
-  set(key, value) {
+  // Write to local storage only (no cloud sync) — used when applying remote data
+  _rawSet(key, value) {
     try {
       if (typeof window !== 'undefined' && window.storage?.set) {
         window.storage.set(key, value, true);
@@ -61,9 +71,14 @@ const store = {
       }
       return true;
     } catch (e) {
-      console.warn('[store.set]', key, e);
+      console.warn('[store._rawSet]', key, e);
       return false;
     }
+  },
+  set(key, value) {
+    const ok = this._rawSet(key, value);
+    if (ok && this._roomId) cloudSet(this._roomId, key, value);
+    return ok;
   },
 };
 
@@ -352,11 +367,16 @@ export default function PlanningPoker() {
   const [timerLimit, setTimerLimit] = useState(60);
   const [timerRunning, setTimerRunning] = useState(false);
 
+  // ── Room / sharing ────────────────────────────────────────
+  const [roomId, setRoomId] = useState(null);
+  const [loadingRoom, setLoadingRoom] = useState(false);
+
   // ── Refs ──────────────────────────────────────────────────
   const pollRef = useRef(null);
   const heartbeatRef = useRef(null);
   const timerRef = useRef(null);
   const userRef = useRef('');
+  const roomIdRef = useRef(null);
   const prevRevealedRef = useRef(false);
   const prevVoteCountRef = useRef(0);
   const toastTimeoutRef = useRef(null);
@@ -410,6 +430,44 @@ export default function PlanningPoker() {
   }, []);
 
   // ─────────────────────────────────────────────────────────
+  // Room sync helpers
+  // ─────────────────────────────────────────────────────────
+
+  // Apply Firebase room data to localStorage without triggering another cloud sync
+  const applyRoomData = useCallback((data) => {
+    if (!data || typeof data !== 'object') return;
+    if ('session' in data) store._rawSet('pp:session', data.session);
+    if (data.votes) Object.entries(data.votes).forEach(([r, v]) => store._rawSet(`pp:votes:${r}`, v));
+    if (data.reveal) Object.entries(data.reveal).forEach(([r, v]) => store._rawSet(`pp:reveal:${r}`, v));
+    if (data.heartbeat) Object.entries(data.heartbeat).forEach(([n, ts]) => store._rawSet(`pp:heartbeat:${n}`, ts));
+  }, []);
+
+  const activateRoom = useCallback((id) => {
+    store.setRoom(id);
+    roomIdRef.current = id;
+    setRoomId(id);
+    const url = new URL(window.location.href);
+    url.searchParams.set('room', id);
+    window.history.replaceState({}, '', url.toString());
+  }, []);
+
+  // On mount: read ?room= from URL and fetch initial state from Firebase
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const r = params.get('room');
+    if (!r) return;
+    store.setRoom(r);
+    roomIdRef.current = r;
+    setRoomId(r);
+    if (!cloudEnabled()) return;
+    setLoadingRoom(true);
+    cloudPull(r)
+      .then((data) => { applyRoomData(data); })
+      .catch(() => {})
+      .finally(() => setLoadingRoom(false));
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ─────────────────────────────────────────────────────────
   // Storage load
   // ─────────────────────────────────────────────────────────
 
@@ -439,6 +497,11 @@ export default function PlanningPoker() {
     }
   }, []);
 
+  // After initial room fetch completes, refresh UI from localStorage
+  useEffect(() => {
+    if (!loadingRoom) loadState();
+  }, [loadingRoom, loadState]);
+
   // ─────────────────────────────────────────────────────────
   // Polling + heartbeat
   // ─────────────────────────────────────────────────────────
@@ -446,8 +509,12 @@ export default function PlanningPoker() {
   useEffect(() => {
     if (!userName) return;
 
-    pollRef.current = setInterval(() => {
+    pollRef.current = setInterval(async () => {
       setSyncing(true);
+      if (roomIdRef.current && cloudEnabled()) {
+        const data = await cloudPull(roomIdRef.current);
+        if (data) applyRoomData(data);
+      }
       loadState();
       setTimeout(() => setSyncing(false), 300);
     }, POLL_INTERVAL);
@@ -602,6 +669,10 @@ export default function PlanningPoker() {
       createdAt: Date.now(),
     };
 
+    // Activate cloud room before writing so first writes go to Firebase
+    const newRoomId = generateRoomId();
+    activateRoom(newRoomId);
+
     store.set(KEYS.SESSION, sess);
     store.set(KEYS.heartbeat(userName), Date.now());
     setSession(sess);
@@ -651,15 +722,24 @@ export default function PlanningPoker() {
     setEditingTopic(false);
   };
 
-  const handleReset = () => {
-    store.set(KEYS.SESSION, null);
+  const handleReset = async () => {
+    if (roomIdRef.current && cloudEnabled()) {
+      await cloudDelete(roomIdRef.current).catch(() => {});
+      const url = new URL(window.location.href);
+      url.searchParams.delete('room');
+      window.history.replaceState({}, '', url.toString());
+      store.setRoom(null);
+      roomIdRef.current = null;
+      setRoomId(null);
+    }
+    store._rawSet(KEYS.SESSION, null);
     if (session) {
       (session.participants || []).forEach((name) => {
-        store.set(KEYS.heartbeat(name), null);
+        store._rawSet(KEYS.heartbeat(name), null);
       });
       for (let r = 1; r <= 50; r++) {
-        store.set(KEYS.votes(r), null);
-        store.set(KEYS.reveal(r), null);
+        store._rawSet(KEYS.votes(r), null);
+        store._rawSet(KEYS.reveal(r), null);
       }
     }
     setSession(null);
@@ -671,10 +751,17 @@ export default function PlanningPoker() {
   };
 
   const handleCopyJoinInfo = () => {
-    const text = `Join our Planning Poker session: "${session?.name}"\nOpen the app and enter your name to participate.`;
+    let text;
+    if (roomId) {
+      const base = window.location.href.split('?')[0];
+      const link = `${base}?room=${roomId}`;
+      text = `Join our Planning Poker session: "${session?.name}"\n${link}`;
+    } else {
+      text = `Join our Planning Poker session: "${session?.name}"\nOpen the app and enter your name to participate.`;
+    }
     navigator.clipboard
       ?.writeText(text)
-      .then(() => showToast('Join info copied!'))
+      .then(() => showToast(roomId ? 'Session link copied!' : 'Join info copied!'))
       .catch(() => setError('Could not copy.'));
   };
 
@@ -700,6 +787,21 @@ export default function PlanningPoker() {
   const timerWarning = timerRunning && timerPct >= 75;
 
   // ─────────────────────────────────────────────────────────
+  // Render: Loading room from Firebase
+  // ─────────────────────────────────────────────────────────
+
+  if (loadingRoom) {
+    return (
+      <div className={`min-h-screen ${bg} flex items-center justify-center`}>
+        <div className="text-center">
+          <div className="w-8 h-8 border-2 border-blue-500 border-t-transparent rounded-full animate-spin mx-auto mb-3" />
+          <p className={`${muted} text-sm`}>Loading session…</p>
+        </div>
+      </div>
+    );
+  }
+
+  // ─────────────────────────────────────────────────────────
   // Render: Name entry
   // ─────────────────────────────────────────────────────────
 
@@ -714,12 +816,16 @@ export default function PlanningPoker() {
             </div>
             <h1 className="text-3xl font-bold mb-1">Planning Poker</h1>
             <p className={`${muted} text-sm`}>Agile estimation for remote teams</p>
-            {existingSession && (
+            {existingSession ? (
               <div className="mt-4 px-4 py-2 bg-green-900/30 border border-green-700/50 rounded-lg text-sm text-green-400">
-                Active session:{' '}
+                {roomId ? 'You\'ve been invited to join: ' : 'Active session: '}
                 <strong className="text-green-300">{existingSession.name}</strong>
               </div>
-            )}
+            ) : roomId ? (
+              <div className="mt-4 px-4 py-2 bg-blue-900/30 border border-blue-700/50 rounded-lg text-sm text-blue-400">
+                Room <strong className="text-blue-300">{roomId}</strong> — enter your name to join
+              </div>
+            ) : null}
           </div>
           <form onSubmit={handleJoin} className="space-y-4">
             <div>
@@ -966,15 +1072,21 @@ export default function PlanningPoker() {
               <Wifi size={13} className="text-green-400" />
               <span>{onlineCount}</span>
             </div>
-            {isFacilitator && (
-              <button
-                onClick={handleCopyJoinInfo}
-                title="Copy join info"
-                className={`${muted} hover:text-gray-200 transition-colors`}
+            {roomId && (
+              <span
+                className={`hidden sm:inline-flex items-center gap-1 text-xs font-mono px-2 py-0.5 rounded-md border ${darkMode ? 'border-gray-600 text-gray-400' : 'border-gray-300 text-gray-500'}`}
+                title="Room code — share with teammates"
               >
-                <Share2 size={16} />
-              </button>
+                {roomId}
+              </span>
             )}
+            <button
+              onClick={handleCopyJoinInfo}
+              title={roomId ? 'Copy session link' : 'Copy join info'}
+              className={`${muted} hover:text-gray-200 transition-colors`}
+            >
+              <Share2 size={16} />
+            </button>
             <button
               onClick={() => setDarkMode((d) => !d)}
               className={`${muted} hover:text-gray-200 transition-colors`}
