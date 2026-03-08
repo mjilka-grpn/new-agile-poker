@@ -6,14 +6,18 @@ import React, {
   useMemo,
 } from 'react';
 import {
+  isEnabled as cloudEnabled,
+  generateRoomId,
+  cloudSet,
+  cloudPull,
+  cloudDelete,
+  cloudSubscribe,
+} from './cloudSync.js';
+import {
   Users,
-  Clock,
   RefreshCw,
   CheckCircle,
-  ChevronRight,
   Copy,
-  Plus,
-  Trash2,
   Edit2,
   BarChart2,
   AlertCircle,
@@ -22,24 +26,17 @@ import {
   Sun,
   RotateCcw,
   Check,
-  ArrowRight,
-  Award,
   LogIn,
   Timer,
   Eye,
-  Download,
-  List,
-  ChevronUp,
-  ChevronDown,
   Coffee,
   Wifi,
-  WifiOff,
   Hash,
   Play,
   Square,
-  Zap,
   Settings,
   Share2,
+  Plus,
 } from 'lucide-react';
 
 // ─────────────────────────────────────────────────────────────
@@ -47,6 +44,8 @@ import {
 // ─────────────────────────────────────────────────────────────
 
 const store = {
+  _roomId: null,
+  setRoom(id) { this._roomId = id; },
   get(key) {
     try {
       if (typeof window !== 'undefined' && window.storage?.get) {
@@ -59,7 +58,8 @@ const store = {
       return null;
     }
   },
-  set(key, value) {
+  // Write to local storage only (no cloud sync) — used when applying remote data
+  _rawSet(key, value) {
     try {
       if (typeof window !== 'undefined' && window.storage?.set) {
         window.storage.set(key, value, true);
@@ -72,9 +72,14 @@ const store = {
       }
       return true;
     } catch (e) {
-      console.warn('[store.set]', key, e);
+      console.warn('[store._rawSet]', key, e);
       return false;
     }
+  },
+  set(key, value) {
+    const ok = this._rawSet(key, value);
+    if (ok && this._roomId) cloudSet(this._roomId, key, value);
+    return ok;
   },
 };
 
@@ -84,13 +89,16 @@ const store = {
 
 const POLL_INTERVAL = 1500;
 const HEARTBEAT_INTERVAL = 3000;
-const OFFLINE_THRESHOLD = 10_000; // ms
+const OFFLINE_THRESHOLD = 10_000;
 
+// Session stored at pp:session
+// Votes stored at pp:votes:{round}
+// Reveal stored at pp:reveal:{round}
+// Heartbeat at pp:heartbeat:{username}
 const KEYS = {
   SESSION: 'pp:session',
-  STORIES: 'pp:stories',
-  votes: (sId, r) => `pp:votes:${sId}:${r}`,
-  reveal: (sId, r) => `pp:reveal:${sId}:${r}`,
+  votes: (r) => `pp:votes:${r}`,
+  reveal: (r) => `pp:reveal:${r}`,
   heartbeat: (u) => `pp:heartbeat:${u}`,
 };
 
@@ -106,9 +114,6 @@ const SCALES = {
 };
 
 const TSHIRT_MAP = { XS: 1, S: 2, M: 3, L: 5, XL: 8, XXL: 13 };
-
-const genId = () =>
-  `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 
 // ─────────────────────────────────────────────────────────────
 // Statistics
@@ -139,8 +144,7 @@ function computeStats(voteMap) {
       : sorted[Math.floor(n / 2)];
   const min = sorted[0];
   const max = sorted[n - 1];
-  const variance =
-    sorted.reduce((acc, v) => acc + (v - avg) ** 2, 0) / n;
+  const variance = sorted.reduce((acc, v) => acc + (v - avg) ** 2, 0) / n;
   const stdDev = +Math.sqrt(variance).toFixed(2);
 
   const uniqueNonSpecial = new Set(
@@ -174,7 +178,7 @@ function isOutlier(vote, stats) {
 }
 
 // ─────────────────────────────────────────────────────────────
-// Confetti Canvas
+// Confetti
 // ─────────────────────────────────────────────────────────────
 
 function Confetti({ active }) {
@@ -193,7 +197,6 @@ function Confetti({ active }) {
       '#f43f5e', '#fb923c', '#facc15',
       '#4ade80', '#60a5fa', '#a78bfa', '#f472b6',
     ];
-
     const particles = Array.from({ length: 180 }, () => ({
       x: Math.random() * canvas.width,
       y: -20 - Math.random() * 120,
@@ -215,7 +218,6 @@ function Confetti({ active }) {
         p.vy += 0.06;
         p.rotation += p.rotVel;
         if (p.y < canvas.height + 30) alive = true;
-
         ctx.save();
         ctx.translate(p.x, p.y);
         ctx.rotate((p.rotation * Math.PI) / 180);
@@ -287,25 +289,23 @@ function SelectCard({ value, selected, onClick }) {
 }
 
 // ─────────────────────────────────────────────────────────────
-// Revealed vote card (with flip animation)
+// Revealed vote card
 // ─────────────────────────────────────────────────────────────
 
-function RevealCard({ value, voter, outlier, level, animate }) {
-  const borderColor =
-    outlier
-      ? 'border-red-500 bg-red-900/40'
-      : level === 'consensus'
-      ? 'border-green-500 bg-green-900/30'
-      : 'border-gray-600 bg-gray-700';
+function RevealCard({ value, voter, outlier, level }) {
+  const borderColor = outlier
+    ? 'border-red-500 bg-red-900/40'
+    : level === 'consensus'
+    ? 'border-green-500 bg-green-900/30'
+    : 'border-gray-600 bg-gray-700';
 
   return (
     <div className="flex flex-col items-center gap-1.5">
       <div
         className={[
           'w-14 h-20 md:w-16 md:h-24 rounded-xl border-2 flex items-center justify-center',
-          'font-bold text-xl shadow-lg',
+          'font-bold text-xl shadow-lg animate-bounce-in',
           borderColor,
-          animate ? 'animate-bounce-in' : '',
         ].join(' ')}
       >
         {value === '☕' ? <Coffee size={20} /> : value}
@@ -344,28 +344,23 @@ export default function PlanningPoker() {
   const [showConfetti, setShowConfetti] = useState(false);
 
   // ── Shared state (mirrored from storage) ──────────────────
+  // session: { name, scale, customValues, facilitator, participants, topic, round }
   const [session, setSession] = useState(null);
-  const [stories, setStories] = useState([]);
   const [votes, setVotes] = useState({});
   const [revealed, setRevealed] = useState(false);
   const [participants, setParticipants] = useState({}); // { name → timestamp }
-  const [currentRound, setCurrentRound] = useState(1);
+  const [round, setRound] = useState(1);
 
   // ── Setup form ───────────────────────────────────────────
   const [setupMode, setSetupMode] = useState(false);
   const [setupName, setSetupName] = useState('');
+  const [setupTopic, setSetupTopic] = useState('');
   const [setupScale, setSetupScale] = useState('fibonacci');
   const [setupCustom, setSetupCustom] = useState('');
-  const [setupStories, setSetupStories] = useState([
-    { id: genId(), title: '', desc: '' },
-  ]);
 
-  // ── Story management ──────────────────────────────────────
-  const [newTitle, setNewTitle] = useState('');
-  const [newDesc, setNewDesc] = useState('');
-  const [editId, setEditId] = useState(null);
-  const [editTitle, setEditTitle] = useState('');
-  const [editDesc, setEditDesc] = useState('');
+  // ── Topic editing ─────────────────────────────────────────
+  const [editingTopic, setEditingTopic] = useState(false);
+  const [editTopicVal, setEditTopicVal] = useState('');
 
   // ── Timer ─────────────────────────────────────────────────
   const [showTimer, setShowTimer] = useState(false);
@@ -373,15 +368,16 @@ export default function PlanningPoker() {
   const [timerLimit, setTimerLimit] = useState(60);
   const [timerRunning, setTimerRunning] = useState(false);
 
-  // ── Custom accept input ───────────────────────────────────
-  const [customAccept, setCustomAccept] = useState('');
-  const [showCustomAccept, setShowCustomAccept] = useState(false);
+  // ── Room / sharing ────────────────────────────────────────
+  const [roomId, setRoomId] = useState(null);
+  const [loadingRoom, setLoadingRoom] = useState(false);
 
   // ── Refs ──────────────────────────────────────────────────
   const pollRef = useRef(null);
   const heartbeatRef = useRef(null);
   const timerRef = useRef(null);
   const userRef = useRef('');
+  const roomIdRef = useRef(null);
   const prevRevealedRef = useRef(false);
   const prevVoteCountRef = useRef(0);
   const toastTimeoutRef = useRef(null);
@@ -394,11 +390,6 @@ export default function PlanningPoker() {
   const isFacilitator = useMemo(
     () => !!session && session.facilitator === userName,
     [session, userName]
-  );
-
-  const currentStory = useMemo(
-    () => (stories.length ? stories[session?.currentStoryIndex ?? 0] : null),
-    [stories, session]
   );
 
   const scale = useMemo(() => {
@@ -421,8 +412,7 @@ export default function PlanningPoker() {
   }, [participants]);
 
   const onlineCount = useMemo(
-    () =>
-      Object.values(onlineStatus).filter((s) => s === 'online').length,
+    () => Object.values(onlineStatus).filter((s) => s === 'online').length,
     [onlineStatus]
   );
 
@@ -441,33 +431,63 @@ export default function PlanningPoker() {
   }, []);
 
   // ─────────────────────────────────────────────────────────
+  // Room sync helpers
+  // ─────────────────────────────────────────────────────────
+
+  // Apply Firebase room data to localStorage without triggering another cloud sync
+  const applyRoomData = useCallback((data) => {
+    if (!data || typeof data !== 'object') return;
+    if ('session' in data) store._rawSet('pp:session', data.session);
+    if (data.votes) Object.entries(data.votes).forEach(([r, v]) => store._rawSet(`pp:votes:${r}`, v));
+    if (data.reveal) Object.entries(data.reveal).forEach(([r, v]) => store._rawSet(`pp:reveal:${r}`, v));
+    if (data.heartbeat) Object.entries(data.heartbeat).forEach(([n, ts]) => store._rawSet(`pp:heartbeat:${n}`, ts));
+  }, []);
+
+  const activateRoom = useCallback((id) => {
+    store.setRoom(id);
+    roomIdRef.current = id;
+    setRoomId(id);
+    const url = new URL(window.location.href);
+    url.searchParams.set('room', id);
+    window.history.replaceState({}, '', url.toString());
+  }, []);
+
+  // On mount: read ?room= from URL and fetch initial state from Firebase
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const r = params.get('room');
+    if (!r) return;
+    store.setRoom(r);
+    roomIdRef.current = r;
+    setRoomId(r);
+    if (!cloudEnabled()) return;
+    setLoadingRoom(true);
+    cloudPull(r)
+      .then((data) => { applyRoomData(data); })
+      .catch(() => {})
+      .finally(() => setLoadingRoom(false));
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ─────────────────────────────────────────────────────────
   // Storage load
   // ─────────────────────────────────────────────────────────
 
   const loadState = useCallback(() => {
     try {
       const sess = store.get(KEYS.SESSION);
-      const strs = store.get(KEYS.STORIES) || [];
       setSession(sess);
-      setStories(strs);
 
-      if (sess && strs.length) {
-        const idx = sess.currentStoryIndex ?? 0;
-        const story = strs[idx];
-        if (story) {
-          const round = sess.rounds?.[story.id] ?? 1;
-          const v = store.get(KEYS.votes(story.id, round)) || {};
-          const r = store.get(KEYS.reveal(story.id, round)) || false;
-          setVotes(v);
-          setRevealed(r);
-          setCurrentRound(round);
-        }
-      }
+      if (sess) {
+        const r = sess.round ?? 1;
+        const v = store.get(KEYS.votes(r)) || {};
+        const rev = store.get(KEYS.reveal(r)) || false;
+        setVotes(v);
+        setRevealed(rev);
+        setRound(r);
 
-      // Heartbeats for all known participants
-      if (sess?.participants?.length) {
+        // Heartbeats
         const parts = {};
-        sess.participants.forEach((name) => {
+        (sess.participants || []).forEach((name) => {
           const ts = store.get(KEYS.heartbeat(name));
           if (ts) parts[name] = ts;
         });
@@ -478,15 +498,34 @@ export default function PlanningPoker() {
     }
   }, []);
 
+  // After initial room fetch completes, refresh UI from localStorage
+  useEffect(() => {
+    if (!loadingRoom) loadState();
+  }, [loadingRoom, loadState]);
+
   // ─────────────────────────────────────────────────────────
-  // Polling + heartbeat effects
+  // Realtime subscription + polling fallback + heartbeat
   // ─────────────────────────────────────────────────────────
 
   useEffect(() => {
     if (!userName) return;
 
-    pollRef.current = setInterval(() => {
+    // Realtime: fires immediately whenever DB changes
+    let unsubscribe = () => {};
+    if (roomIdRef.current && cloudEnabled()) {
+      unsubscribe = cloudSubscribe(roomIdRef.current, (data) => {
+        applyRoomData(data);
+        loadState();
+      });
+    }
+
+    // Polling fallback (less frequent now that Realtime covers most updates)
+    pollRef.current = setInterval(async () => {
       setSyncing(true);
+      if (roomIdRef.current && cloudEnabled()) {
+        const data = await cloudPull(roomIdRef.current);
+        if (data) applyRoomData(data);
+      }
       loadState();
       setTimeout(() => setSyncing(false), 300);
     }, POLL_INTERVAL);
@@ -499,17 +538,17 @@ export default function PlanningPoker() {
     store.set(KEYS.heartbeat(userName), Date.now());
 
     return () => {
+      unsubscribe();
       clearInterval(pollRef.current);
       clearInterval(heartbeatRef.current);
     };
   }, [userName, loadState]);
 
-  // Initial load
   useEffect(() => {
     loadState();
   }, [loadState]);
 
-  // Confetti on reveal transition
+  // Confetti on reveal transition (consensus)
   useEffect(() => {
     if (revealed && !prevRevealedRef.current && voteCount > 0) {
       const s = computeStats(votes);
@@ -556,7 +595,7 @@ export default function PlanningPoker() {
 
   // Keyboard shortcuts
   useEffect(() => {
-    if (!session || !currentStory || revealed || !userName) return;
+    if (!session || revealed || !userName) return;
     const handler = (e) => {
       if (
         e.target.tagName === 'INPUT' ||
@@ -572,7 +611,7 @@ export default function PlanningPoker() {
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [session, currentStory, revealed, scale, userName]);
+  }, [session, revealed, scale, userName]);
 
   // ─────────────────────────────────────────────────────────
   // Storage write helpers
@@ -583,43 +622,51 @@ export default function PlanningPoker() {
       const updated = { ...session, ...updates };
       const ok = store.set(KEYS.SESSION, updated);
       if (ok) setSession(updated);
-      else setError('Failed to save session. Check storage availability.');
+      else setError('Failed to save session.');
       return ok;
     },
     [session]
   );
 
-  const writeStories = useCallback((newStories) => {
-    const ok = store.set(KEYS.STORIES, newStories);
-    if (ok) setStories(newStories);
-    else setError('Failed to save stories.');
-    return ok;
-  }, []);
-
   // ─────────────────────────────────────────────────────────
   // Event handlers
   // ─────────────────────────────────────────────────────────
 
-  const handleJoin = (e) => {
+  const handleJoin = async (e) => {
     e.preventDefault();
     const name = nameInput.trim();
     if (!name) return;
 
-    // Register in session participants list if session exists
-    const sess = store.get(KEYS.SESSION);
+    // If joining via invite link, pull fresh room state so we see the session
+    // immediately without relying on the earlier (possibly incomplete) background pull.
+    let freshSession = null;
+    if (roomIdRef.current && cloudEnabled()) {
+      try {
+        const data = await cloudPull(roomIdRef.current);
+        if (data) {
+          applyRoomData(data);
+          freshSession = data.session ?? null;
+        }
+      } catch (_) { /* ignore — fall back to localStorage */ }
+    }
+
+    // Fall back to whatever is already in localStorage
+    const sess = freshSession ?? store.get(KEYS.SESSION);
     if (sess) {
       const list = sess.participants || [];
       if (!list.includes(name)) {
-        store.set(KEYS.SESSION, {
-          ...sess,
-          participants: [...list, name],
-        });
+        const updated = { ...sess, participants: [...list, name] };
+        store.set(KEYS.SESSION, updated);
+        freshSession = updated;
+      } else {
+        freshSession = sess;
       }
     }
 
     store.set(KEYS.heartbeat(name), Date.now());
+    // Directly update React state — don't go through localStorage round-trip
+    if (freshSession) setSession(freshSession);
     setUserName(name);
-    // loadState will fire via polling
   };
 
   const handleCreateSession = (e) => {
@@ -628,63 +675,49 @@ export default function PlanningPoker() {
       setError('Please enter a session name.');
       return;
     }
-
-    const customValues =
-      setupScale === 'custom'
-        ? setupCustom
-            .split(',')
-            .map((v) => v.trim())
-            .filter(Boolean)
-        : null;
-
-    if (setupScale === 'custom' && (!customValues || !customValues.length)) {
-      setError('Please enter custom card values.');
+    if (!setupTopic.trim()) {
+      setError('Please enter a topic to estimate.');
       return;
     }
 
-    const storyList = setupStories
-      .filter((s) => s.title.trim())
-      .map((s) => ({
-        id: s.id,
-        title: s.title.trim(),
-        description: s.desc?.trim() || '',
-        finalEstimate: null,
-        roundCount: 0,
-      }));
+    const customValues =
+      setupScale === 'custom'
+        ? setupCustom.split(',').map((v) => v.trim()).filter(Boolean)
+        : null;
 
-    if (!storyList.length) {
-      setError('Please add at least one story.');
+    if (setupScale === 'custom' && !customValues?.length) {
+      setError('Please enter custom card values.');
       return;
     }
 
     const sess = {
       name: setupName.trim(),
+      topic: setupTopic.trim(),
       scale: setupScale,
       customValues,
       facilitator: userName,
       participants: [userName],
-      currentStoryIndex: 0,
-      phase: 'voting',
-      rounds: {},
+      round: 1,
       createdAt: Date.now(),
     };
 
-    store.set(KEYS.SESSION, sess);
-    store.set(KEYS.STORIES, storyList);
-    store.set(KEYS.heartbeat(userName), Date.now());
+    // Activate cloud room before writing so first writes go to Firebase
+    const newRoomId = generateRoomId();
+    activateRoom(newRoomId);
 
+    store.set(KEYS.SESSION, sess);
+    store.set(KEYS.heartbeat(userName), Date.now());
     setSession(sess);
-    setStories(storyList);
     setSetupMode(false);
     setVotes({});
     setRevealed(false);
-    setCurrentRound(1);
+    setRound(1);
     setError(null);
   };
 
   const handleVote = (value) => {
-    if (!currentStory || !userName) return;
-    const key = KEYS.votes(currentStory.id, currentRound);
+    if (!session || !userName) return;
+    const key = KEYS.votes(round);
     const current = store.get(key) || {};
     const updated = { ...current, [userName]: value };
     const ok = store.set(key, updated);
@@ -693,8 +726,7 @@ export default function PlanningPoker() {
   };
 
   const handleReveal = () => {
-    if (!currentStory) return;
-    store.set(KEYS.reveal(currentStory.id, currentRound), true);
+    store.set(KEYS.reveal(round), true);
     setRevealed(true);
     setTimerRunning(false);
     const s = computeStats(votes);
@@ -705,162 +737,63 @@ export default function PlanningPoker() {
     }
   };
 
-  const handleAccept = (estimate) => {
-    if (!currentStory || !session) return;
-    const finalEst =
-      estimate ?? stats?.median ?? Object.values(votes)[0] ?? '?';
-
-    const updatedStories = stories.map((s, i) =>
-      i === (session.currentStoryIndex ?? 0)
-        ? { ...s, finalEstimate: String(finalEst), roundCount: currentRound }
-        : s
-    );
-    writeStories(updatedStories);
-
-    const nextIdx = (session.currentStoryIndex ?? 0) + 1;
-    const allDone = nextIdx >= stories.length;
-
-    if (allDone) {
-      writeSession({ phase: 'summary' });
-    } else {
-      writeSession({ currentStoryIndex: nextIdx });
-      setVotes({});
-      setRevealed(false);
-      setCurrentRound(1);
-      resetTimer();
-    }
-    setShowCustomAccept(false);
-    setCustomAccept('');
-  };
-
-  const handleReVote = () => {
-    if (!currentStory || !session) return;
-    const next = currentRound + 1;
-    const updatedRounds = { ...(session.rounds || {}), [currentStory.id]: next };
-    writeSession({ rounds: updatedRounds });
-    setCurrentRound(next);
+  const handleClearVotes = () => {
+    const nextRound = round + 1;
+    writeSession({ round: nextRound });
+    setRound(nextRound);
     setVotes({});
     setRevealed(false);
-    resetTimer();
+    setTimerSeconds(0);
+    setTimerRunning(false);
+    showToast('Votes cleared. Ready to vote again!');
   };
 
-  const handleSelectStory = (idx) => {
-    if (!isFacilitator) return;
-    writeSession({ currentStoryIndex: idx });
-    setVotes({});
-    setRevealed(false);
-    setCurrentRound(1);
-    resetTimer();
+  const handleSaveTopic = () => {
+    if (!editTopicVal.trim()) return;
+    writeSession({ topic: editTopicVal.trim() });
+    setEditingTopic(false);
   };
 
-  const handleAddStory = (e) => {
-    e.preventDefault();
-    if (!newTitle.trim()) return;
-    const story = {
-      id: genId(),
-      title: newTitle.trim(),
-      description: newDesc.trim(),
-      finalEstimate: null,
-      roundCount: 0,
-    };
-    writeStories([...stories, story]);
-    setNewTitle('');
-    setNewDesc('');
-  };
-
-  const handleDeleteStory = (id) => {
-    const updated = stories.filter((s) => s.id !== id);
-    const newIdx = Math.min(
-      session?.currentStoryIndex ?? 0,
-      Math.max(0, updated.length - 1)
-    );
-    writeStories(updated);
-    if (updated.length && newIdx !== session?.currentStoryIndex) {
-      writeSession({ currentStoryIndex: newIdx });
+  const handleReset = async () => {
+    if (roomIdRef.current && cloudEnabled()) {
+      await cloudDelete(roomIdRef.current).catch(() => {});
+      const url = new URL(window.location.href);
+      url.searchParams.delete('room');
+      window.history.replaceState({}, '', url.toString());
+      store.setRoom(null);
+      roomIdRef.current = null;
+      setRoomId(null);
     }
-  };
-
-  const handleSaveEdit = () => {
-    writeStories(
-      stories.map((s) =>
-        s.id === editId
-          ? { ...s, title: editTitle.trim(), description: editDesc.trim() }
-          : s
-      )
-    );
-    setEditId(null);
-  };
-
-  const handleMoveStory = (idx, dir) => {
-    if (!isFacilitator) return;
-    const newIdx = idx + dir;
-    if (newIdx < 0 || newIdx >= stories.length) return;
-    const arr = [...stories];
-    [arr[idx], arr[newIdx]] = [arr[newIdx], arr[idx]];
-    writeStories(arr);
-    if (session?.currentStoryIndex === idx) {
-      writeSession({ currentStoryIndex: newIdx });
-    }
-  };
-
-  const handleReset = () => {
-    // Clear all pp: keys
-    store.set(KEYS.SESSION, null);
-    store.set(KEYS.STORIES, null);
+    store._rawSet(KEYS.SESSION, null);
     if (session) {
       (session.participants || []).forEach((name) => {
-        store.set(KEYS.heartbeat(name), null);
+        store._rawSet(KEYS.heartbeat(name), null);
       });
-      stories.forEach((s) => {
-        for (let r = 1; r <= 20; r++) {
-          store.set(KEYS.votes(s.id, r), null);
-          store.set(KEYS.reveal(s.id, r), null);
-        }
-      });
+      for (let r = 1; r <= 50; r++) {
+        store._rawSet(KEYS.votes(r), null);
+        store._rawSet(KEYS.reveal(r), null);
+      }
     }
     setSession(null);
-    setStories([]);
     setVotes({});
     setRevealed(false);
-    setCurrentRound(1);
+    setRound(1);
     setSetupMode(false);
     showToast('Session reset.');
   };
 
-  const handleExport = () => {
-    const lines = [
-      `# Planning Poker – ${session?.name || 'Session'}`,
-      `Date: ${new Date().toLocaleDateString()}`,
-      '',
-      '| Story | Estimate | Rounds |',
-      '|-------|----------|--------|',
-      ...stories.map(
-        (s) => `| ${s.title} | ${s.finalEstimate ?? '—'} | ${s.roundCount || 1} |`
-      ),
-    ];
-    const text = lines.join('\n');
-    if (navigator.clipboard?.writeText) {
-      navigator.clipboard
-        .writeText(text)
-        .then(() => showToast('Summary copied to clipboard!'))
-        .catch(() => setError('Could not copy — please copy manually.'));
-    } else {
-      // Fallback
-      const ta = document.createElement('textarea');
-      ta.value = text;
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      document.body.removeChild(ta);
-      showToast('Summary copied!');
-    }
-  };
-
   const handleCopyJoinInfo = () => {
-    const text = `Join our Planning Poker session: "${session?.name}"\nOpen the app and enter your name to participate.`;
+    let text;
+    if (roomId) {
+      const base = window.location.href.split('?')[0];
+      const link = `${base}?room=${roomId}`;
+      text = `Join our Planning Poker session: "${session?.name}"\n${link}`;
+    } else {
+      text = `Join our Planning Poker session: "${session?.name}"\nOpen the app and enter your name to participate.`;
+    }
     navigator.clipboard
       ?.writeText(text)
-      .then(() => showToast('Join info copied!'))
+      .then(() => showToast(roomId ? 'Session link copied!' : 'Join info copied!'))
       .catch(() => setError('Could not copy.'));
   };
 
@@ -874,14 +807,31 @@ export default function PlanningPoker() {
   // ─────────────────────────────────────────────────────────
 
   const bg = darkMode ? 'bg-gray-900 text-gray-100' : 'bg-gray-50 text-gray-900';
-  const card = darkMode
-    ? 'bg-gray-800 border-gray-700'
-    : 'bg-white border-gray-200';
+  const card = darkMode ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200';
   const inp = darkMode
     ? 'bg-gray-700 border-gray-600 text-gray-100 placeholder-gray-500 focus:border-blue-500'
     : 'bg-white border-gray-300 text-gray-900 placeholder-gray-400 focus:border-blue-500';
   const muted = darkMode ? 'text-gray-400' : 'text-gray-500';
   const divider = darkMode ? 'border-gray-700' : 'border-gray-200';
+
+  const timerPct = Math.min(100, (timerSeconds / timerLimit) * 100);
+  const timeLeft = Math.max(0, timerLimit - timerSeconds);
+  const timerWarning = timerRunning && timerPct >= 75;
+
+  // ─────────────────────────────────────────────────────────
+  // Render: Loading room from Firebase
+  // ─────────────────────────────────────────────────────────
+
+  if (loadingRoom) {
+    return (
+      <div className={`min-h-screen ${bg} flex items-center justify-center`}>
+        <div className="text-center">
+          <div className="w-8 h-8 border-2 border-blue-500 border-t-transparent rounded-full animate-spin mx-auto mb-3" />
+          <p className={`${muted} text-sm`}>Loading session…</p>
+        </div>
+      </div>
+    );
+  }
 
   // ─────────────────────────────────────────────────────────
   // Render: Name entry
@@ -891,23 +841,23 @@ export default function PlanningPoker() {
     const existingSession = store.get(KEYS.SESSION);
     return (
       <div className={`min-h-screen ${bg} flex items-center justify-center p-4`}>
-        <div
-          className={`${card} border rounded-2xl p-8 w-full max-w-md shadow-2xl animate-slide-up`}
-        >
+        <div className={`${card} border rounded-2xl p-8 w-full max-w-md shadow-2xl`}>
           <div className="text-center mb-8">
             <div className="w-16 h-16 bg-blue-600 rounded-2xl flex items-center justify-center mx-auto mb-4 shadow-lg">
               <Hash size={32} className="text-white" />
             </div>
             <h1 className="text-3xl font-bold mb-1">Planning Poker</h1>
-            <p className={`${muted} text-sm`}>
-              Agile estimation for remote teams
-            </p>
-            {existingSession && (
+            <p className={`${muted} text-sm`}>Agile estimation for remote teams</p>
+            {existingSession ? (
               <div className="mt-4 px-4 py-2 bg-green-900/30 border border-green-700/50 rounded-lg text-sm text-green-400">
-                Active session:{' '}
+                {roomId ? 'You\'ve been invited to join: ' : 'Active session: '}
                 <strong className="text-green-300">{existingSession.name}</strong>
               </div>
-            )}
+            ) : roomId ? (
+              <div className="mt-4 px-4 py-2 bg-blue-900/30 border border-blue-700/50 rounded-lg text-sm text-blue-400">
+                Room <strong className="text-blue-300">{roomId}</strong> — enter your name to join
+              </div>
+            ) : null}
           </div>
           <form onSubmit={handleJoin} className="space-y-4">
             <div>
@@ -944,13 +894,13 @@ export default function PlanningPoker() {
   }
 
   // ─────────────────────────────────────────────────────────
-  // Render: Session setup (facilitator only)
+  // Render: Session setup
   // ─────────────────────────────────────────────────────────
 
   if (setupMode) {
     return (
       <div className={`min-h-screen ${bg} p-4`}>
-        <div className="max-w-2xl mx-auto">
+        <div className="max-w-lg mx-auto">
           <div className="flex items-center gap-3 mb-6">
             <button
               onClick={() => { setSetupMode(false); setError(null); }}
@@ -962,25 +912,40 @@ export default function PlanningPoker() {
             <span className={`ml-2 text-sm ${muted}`}>as {userName}</span>
           </div>
 
-          <form onSubmit={handleCreateSession} className="space-y-5">
+          <form onSubmit={handleCreateSession} className="space-y-4">
             {/* Session name */}
-            <div className={`${card} border rounded-xl p-5`}>
-              <h3 className="font-semibold mb-3 flex items-center gap-2">
+            <div className={`${card} border rounded-xl p-5 space-y-3`}>
+              <h3 className="font-semibold flex items-center gap-2">
                 <Settings size={16} className="text-blue-400" />
                 Session Details
               </h3>
-              <input
-                className={`w-full px-4 py-2.5 border rounded-xl outline-none transition-colors ${inp}`}
-                placeholder="Session name (e.g. Sprint 42 Planning)"
-                value={setupName}
-                onChange={(e) => setSetupName(e.target.value)}
-                required
-              />
+              <div>
+                <label className={`block text-sm mb-1.5 ${muted}`}>Session name</label>
+                <input
+                  className={`w-full px-4 py-2.5 border rounded-xl outline-none transition-colors ${inp}`}
+                  placeholder="e.g. Sprint 42 Planning"
+                  value={setupName}
+                  onChange={(e) => setSetupName(e.target.value)}
+                  required
+                />
+              </div>
+              <div>
+                <label className={`block text-sm mb-1.5 ${muted}`}>
+                  Topic / item to estimate
+                </label>
+                <input
+                  className={`w-full px-4 py-2.5 border rounded-xl outline-none transition-colors ${inp}`}
+                  placeholder="e.g. User login flow, JIRA-123..."
+                  value={setupTopic}
+                  onChange={(e) => setSetupTopic(e.target.value)}
+                  required
+                />
+              </div>
             </div>
 
             {/* Card scale */}
             <div className={`${card} border rounded-xl p-5`}>
-              <h3 className="font-semibold mb-3 flex items-center gap-2">
+              <h3 className="font-semibold flex items-center gap-2 mb-3">
                 <Hash size={16} className="text-blue-400" />
                 Card Scale
               </h3>
@@ -1031,64 +996,6 @@ export default function PlanningPoker() {
               )}
             </div>
 
-            {/* Stories */}
-            <div className={`${card} border rounded-xl p-5`}>
-              <h3 className="font-semibold mb-3 flex items-center gap-2">
-                <List size={16} className="text-blue-400" />
-                Stories to Estimate
-              </h3>
-              <div className="space-y-3 mb-3">
-                {setupStories.map((story, i) => (
-                  <div key={story.id} className="flex gap-2">
-                    <div className="flex-1 space-y-1.5">
-                      <input
-                        className={`w-full px-3 py-2 border rounded-lg outline-none text-sm transition-colors ${inp}`}
-                        placeholder={`Story ${i + 1} title...`}
-                        value={story.title}
-                        onChange={(e) => {
-                          const arr = [...setupStories];
-                          arr[i] = { ...arr[i], title: e.target.value };
-                          setSetupStories(arr);
-                        }}
-                      />
-                      <input
-                        className={`w-full px-3 py-2 border rounded-lg outline-none text-sm transition-colors ${inp}`}
-                        placeholder="Description (optional)"
-                        value={story.desc || ''}
-                        onChange={(e) => {
-                          const arr = [...setupStories];
-                          arr[i] = { ...arr[i], desc: e.target.value };
-                          setSetupStories(arr);
-                        }}
-                      />
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setSetupStories(setupStories.filter((_, j) => j !== i))
-                      }
-                      className={`${muted} hover:text-red-400 transition-colors self-start pt-2`}
-                    >
-                      <Trash2 size={15} />
-                    </button>
-                  </div>
-                ))}
-              </div>
-              <button
-                type="button"
-                onClick={() =>
-                  setSetupStories([
-                    ...setupStories,
-                    { id: genId(), title: '', desc: '' },
-                  ])
-                }
-                className="flex items-center gap-1.5 text-blue-400 hover:text-blue-300 text-sm transition-colors"
-              >
-                <Plus size={15} />
-                Add story
-              </button>
-            </div>
-
             {error && (
               <div className="flex items-center gap-2 text-red-400 bg-red-900/20 border border-red-800 rounded-xl p-3 text-sm">
                 <AlertCircle size={15} />
@@ -1115,29 +1022,46 @@ export default function PlanningPoker() {
 
   if (!session) {
     return (
-      <div
-        className={`min-h-screen ${bg} flex items-center justify-center p-4`}
-      >
-        <div
-          className={`${card} border rounded-2xl p-8 w-full max-w-md shadow-2xl text-center animate-slide-up`}
-        >
+      <div className={`min-h-screen ${bg} flex items-center justify-center p-4`}>
+        <div className={`${card} border rounded-2xl p-8 w-full max-w-md shadow-2xl text-center`}>
           <div className="w-16 h-16 bg-gray-700 rounded-2xl flex items-center justify-center mx-auto mb-5">
             <Users size={32} className="text-gray-400" />
           </div>
-          <h2 className="text-2xl font-bold mb-2">No Active Session</h2>
-          <p className={`${muted} text-sm mb-6`}>
-            Welcome, <strong>{userName}</strong>! Create a new session or wait
-            for the facilitator to set one up.
-          </p>
+          {roomId ? (
+            <>
+              <h2 className="text-2xl font-bold mb-2">Waiting for Session</h2>
+              <p className={`${muted} text-sm mb-6`}>
+                Welcome, <strong>{userName}</strong>! The facilitator hasn&apos;t
+                started a session yet. Hang tight or refresh to check.
+              </p>
+            </>
+          ) : (
+            <>
+              <h2 className="text-2xl font-bold mb-2">No Active Session</h2>
+              <p className={`${muted} text-sm mb-6`}>
+                Welcome, <strong>{userName}</strong>! Create a new session or wait
+                for the facilitator to set one up.
+              </p>
+            </>
+          )}
+          {!roomId && (
+            <button
+              onClick={() => setSetupMode(true)}
+              className="w-full bg-blue-600 hover:bg-blue-700 text-white py-3 rounded-xl font-semibold transition-colors flex items-center justify-center gap-2 mb-3"
+            >
+              <Plus size={18} />
+              Create Session
+            </button>
+          )}
           <button
-            onClick={() => setSetupMode(true)}
-            className="w-full bg-blue-600 hover:bg-blue-700 text-white py-3 rounded-xl font-semibold transition-colors flex items-center justify-center gap-2 mb-3"
-          >
-            <Plus size={18} />
-            Create Session
-          </button>
-          <button
-            onClick={() => {
+            onClick={async () => {
+              if (roomId && cloudEnabled()) {
+                const data = await cloudPull(roomId);
+                if (data) {
+                  applyRoomData(data);
+                  if (data.session) { setSession(data.session); }
+                }
+              }
               loadState();
               showToast('Checking for sessions…');
             }}
@@ -1152,122 +1076,8 @@ export default function PlanningPoker() {
   }
 
   // ─────────────────────────────────────────────────────────
-  // Render: Summary
-  // ─────────────────────────────────────────────────────────
-
-  if (session.phase === 'summary') {
-    const totalEstimated = stories.filter((s) => s.finalEstimate).length;
-    return (
-      <div className={`min-h-screen ${bg} p-4`}>
-        <Confetti active={showConfetti} />
-        {toast && (
-          <div className="fixed top-4 right-4 z-50 bg-gray-800 border border-gray-600 text-white px-4 py-2 rounded-xl shadow-xl text-sm animate-slide-up">
-            {toast}
-          </div>
-        )}
-        <div className="max-w-3xl mx-auto">
-          <div className="flex items-center justify-between mb-6 flex-wrap gap-3">
-            <div>
-              <h1 className="text-2xl font-bold">{session.name}</h1>
-              <p className={`${muted} text-sm`}>
-                {totalEstimated}/{stories.length} stories estimated
-              </p>
-            </div>
-            <div className="flex gap-2">
-              <button
-                onClick={handleExport}
-                className="flex items-center gap-2 px-4 py-2 bg-green-700 hover:bg-green-600 text-white rounded-lg text-sm font-medium transition-colors"
-              >
-                <Copy size={15} />
-                Copy Markdown
-              </button>
-              {isFacilitator && (
-                <button
-                  onClick={handleReset}
-                  className="flex items-center gap-2 px-4 py-2 bg-red-900/50 hover:bg-red-800 border border-red-700 text-red-400 rounded-lg text-sm font-medium transition-colors"
-                >
-                  <RotateCcw size={15} />
-                  New Session
-                </button>
-              )}
-            </div>
-          </div>
-
-          <div className={`${card} border rounded-xl overflow-hidden`}>
-            <div className={`px-4 py-3 border-b ${divider}`}>
-              <div className="flex items-center gap-2 text-green-400 font-semibold">
-                <Award size={18} />
-                Estimation Summary
-              </div>
-            </div>
-            <div className="overflow-x-auto">
-              <table className="w-full">
-                <thead>
-                  <tr
-                    className={darkMode ? 'bg-gray-700/40' : 'bg-gray-50'}
-                  >
-                    <th className={`text-left p-4 text-sm font-medium ${muted}`}>
-                      Story
-                    </th>
-                    <th
-                      className={`text-center p-4 text-sm font-medium ${muted}`}
-                    >
-                      Estimate
-                    </th>
-                    <th
-                      className={`text-center p-4 text-sm font-medium ${muted}`}
-                    >
-                      Rounds
-                    </th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {stories.map((story) => (
-                    <tr
-                      key={story.id}
-                      className={`border-t ${divider}`}
-                    >
-                      <td className="p-4">
-                        <div className="font-medium">{story.title}</div>
-                        {story.description && (
-                          <div className={`text-sm ${muted} mt-0.5`}>
-                            {story.description}
-                          </div>
-                        )}
-                      </td>
-                      <td className="p-4 text-center">
-                        <span
-                          className={[
-                            'inline-block px-3 py-1 rounded-full font-bold text-sm',
-                            story.finalEstimate
-                              ? 'bg-blue-900/50 text-blue-300 border border-blue-700'
-                              : 'bg-gray-700 text-gray-500',
-                          ].join(' ')}
-                        >
-                          {story.finalEstimate ?? '—'}
-                        </span>
-                      </td>
-                      <td className={`p-4 text-center text-sm ${muted}`}>
-                        {story.roundCount || 1}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  // ─────────────────────────────────────────────────────────
   // Render: Main voting view
   // ─────────────────────────────────────────────────────────
-
-  const timerPct = Math.min(100, (timerSeconds / timerLimit) * 100);
-  const timeLeft = Math.max(0, timerLimit - timerSeconds);
-  const timerWarning = timerRunning && timerPct >= 75;
 
   return (
     <div className={`min-h-screen ${bg}`}>
@@ -1275,27 +1085,23 @@ export default function PlanningPoker() {
 
       {/* Toast */}
       {toast && (
-        <div className="fixed top-4 right-4 z-50 bg-gray-800 border border-gray-600 text-white px-4 py-2 rounded-xl shadow-xl text-sm animate-slide-up flex items-center gap-2">
+        <div className="fixed top-4 right-4 z-50 bg-gray-800 border border-gray-600 text-white px-4 py-2 rounded-xl shadow-xl text-sm flex items-center gap-2">
           {toast}
         </div>
       )}
 
       {/* Error */}
       {error && (
-        <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 bg-red-900 border border-red-700 text-white px-4 py-2 rounded-xl shadow-xl text-sm flex items-center gap-2 animate-slide-up">
+        <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 bg-red-900 border border-red-700 text-white px-4 py-2 rounded-xl shadow-xl text-sm flex items-center gap-2">
           <AlertCircle size={14} />
           {error}
-          <button onClick={() => setError(null)}>
-            <X size={14} />
-          </button>
+          <button onClick={() => setError(null)}><X size={14} /></button>
         </div>
       )}
 
       {/* Header */}
-      <header
-        className={`border-b ${divider} ${darkMode ? 'bg-gray-800' : 'bg-white'} px-4 py-3 sticky top-0 z-30`}
-      >
-        <div className="max-w-6xl mx-auto flex items-center justify-between gap-3">
+      <header className={`border-b ${divider} ${darkMode ? 'bg-gray-800' : 'bg-white'} px-4 py-3 sticky top-0 z-30`}>
+        <div className="max-w-4xl mx-auto flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <div className="w-8 h-8 bg-blue-600 rounded-lg flex items-center justify-center shrink-0">
               <Hash size={15} className="text-white" />
@@ -1322,15 +1128,21 @@ export default function PlanningPoker() {
               <Wifi size={13} className="text-green-400" />
               <span>{onlineCount}</span>
             </div>
-            {isFacilitator && (
-              <button
-                onClick={handleCopyJoinInfo}
-                title="Copy join info"
-                className={`${muted} hover:text-gray-200 transition-colors`}
+            {roomId && (
+              <span
+                className={`hidden sm:inline-flex items-center gap-1 text-xs font-mono px-2 py-0.5 rounded-md border ${darkMode ? 'border-gray-600 text-gray-400' : 'border-gray-300 text-gray-500'}`}
+                title="Room code — share with teammates"
               >
-                <Share2 size={16} />
-              </button>
+                {roomId}
+              </span>
             )}
+            <button
+              onClick={handleCopyJoinInfo}
+              title={roomId ? 'Copy session link' : 'Copy join info'}
+              className={`${muted} hover:text-gray-200 transition-colors`}
+            >
+              <Share2 size={16} />
+            </button>
             <button
               onClick={() => setDarkMode((d) => !d)}
               className={`${muted} hover:text-gray-200 transition-colors`}
@@ -1350,133 +1162,9 @@ export default function PlanningPoker() {
         </div>
       </header>
 
-      <div className="max-w-6xl mx-auto p-4 grid grid-cols-1 lg:grid-cols-4 gap-4">
-        {/* ── Left panel: stories + participants ── */}
-        <aside className="lg:col-span-1 space-y-3">
-          {/* Story list */}
-          <div className={`${card} border rounded-xl overflow-hidden`}>
-            <div className={`px-3 py-2.5 border-b ${divider} flex items-center gap-2`}>
-              <List size={13} className={muted} />
-              <span className="text-sm font-semibold">
-                Stories{' '}
-                <span className={`font-normal ${muted}`}>
-                  ({stories.filter((s) => s.finalEstimate).length}/
-                  {stories.length})
-                </span>
-              </span>
-            </div>
-            <div className={`divide-y ${divider}`}>
-              {stories.map((story, i) => {
-                const active = i === (session.currentStoryIndex ?? 0);
-                return (
-                  <div
-                    key={story.id}
-                    onClick={() => isFacilitator && handleSelectStory(i)}
-                    className={[
-                      'px-3 py-2.5 cursor-pointer transition-colors group',
-                      active
-                        ? 'bg-blue-900/30 border-l-2 border-l-blue-500'
-                        : darkMode
-                        ? 'hover:bg-gray-700/40'
-                        : 'hover:bg-gray-50',
-                    ].join(' ')}
-                  >
-                    <div className="flex items-start gap-1.5">
-                      <div className="flex-1 min-w-0">
-                        <div
-                          className={`text-sm font-medium truncate ${
-                            active ? 'text-blue-300' : ''
-                          }`}
-                        >
-                          {story.title}
-                        </div>
-                        {story.finalEstimate && (
-                          <span className="text-xs font-bold text-green-400">
-                            {story.finalEstimate}
-                          </span>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-0.5 shrink-0 opacity-0 group-hover:opacity-100 transition-opacity">
-                        {isFacilitator && (
-                          <>
-                            <button
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleMoveStory(i, -1);
-                              }}
-                              className={`${muted} hover:text-gray-200 disabled:opacity-30`}
-                              disabled={i === 0}
-                            >
-                              <ChevronUp size={13} />
-                            </button>
-                            <button
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleMoveStory(i, 1);
-                              }}
-                              className={`${muted} hover:text-gray-200 disabled:opacity-30`}
-                              disabled={i === stories.length - 1}
-                            >
-                              <ChevronDown size={13} />
-                            </button>
-                            {!active && (
-                              <button
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleDeleteStory(story.id);
-                                }}
-                                className={`${muted} hover:text-red-400`}
-                              >
-                                <Trash2 size={12} />
-                              </button>
-                            )}
-                          </>
-                        )}
-                        {story.finalEstimate && (
-                          <Check size={12} className="text-green-400" />
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-
-            {/* Add story form */}
-            {isFacilitator && (
-              <form
-                onSubmit={handleAddStory}
-                className={`p-3 border-t ${divider} space-y-1.5`}
-              >
-                <input
-                  className={`w-full px-2.5 py-1.5 border rounded-lg outline-none text-sm transition-colors ${inp}`}
-                  placeholder="New story title..."
-                  value={newTitle}
-                  onChange={(e) => setNewTitle(e.target.value)}
-                />
-                <input
-                  className={`w-full px-2.5 py-1.5 border rounded-lg outline-none text-xs transition-colors ${inp}`}
-                  placeholder="Description (optional)"
-                  value={newDesc}
-                  onChange={(e) => setNewDesc(e.target.value)}
-                />
-                <button
-                  type="submit"
-                  disabled={!newTitle.trim()}
-                  className={`w-full flex items-center justify-center gap-1 py-1.5 rounded-lg text-xs font-medium transition-colors ${
-                    darkMode
-                      ? 'bg-gray-700 hover:bg-gray-600 disabled:opacity-40 text-gray-300'
-                      : 'bg-gray-100 hover:bg-gray-200 disabled:opacity-40 text-gray-600'
-                  }`}
-                >
-                  <Plus size={13} />
-                  Add Story
-                </button>
-              </form>
-            )}
-          </div>
-
-          {/* Participants */}
+      <div className="max-w-4xl mx-auto p-4 grid grid-cols-1 lg:grid-cols-4 gap-4">
+        {/* ── Left panel: participants ── */}
+        <aside className="lg:col-span-1">
           <div className={`${card} border rounded-xl overflow-hidden`}>
             <div className={`px-3 py-2.5 border-b ${divider} flex items-center gap-2`}>
               <Users size={13} className={muted} />
@@ -1488,7 +1176,6 @@ export default function PlanningPoker() {
               )}
             </div>
             <div className="p-3 space-y-2">
-              {/* Show current user if not yet in list */}
               {!onlineStatus[userName] && (
                 <div className="flex items-center gap-2 text-sm">
                   <StatusDot status="online" />
@@ -1529,384 +1216,297 @@ export default function PlanningPoker() {
                 );
               })}
             </div>
+            {roomId && (
+              <div className={`px-3 pb-3 border-t ${divider} pt-3`}>
+                <button
+                  onClick={handleCopyJoinInfo}
+                  className="w-full flex items-center justify-center gap-2 text-xs py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-medium transition-colors"
+                >
+                  <Share2 size={13} />
+                  Invite teammates
+                </button>
+                <p className={`text-xs text-center mt-1.5 ${muted} font-mono`}>{roomId}</p>
+              </div>
+            )}
           </div>
         </aside>
 
         {/* ── Main area ── */}
         <main className="lg:col-span-3 space-y-4">
-          {currentStory ? (
-            <>
-              {/* Current story card */}
-              <div className={`${card} border rounded-xl p-4`}>
-                <div className="flex items-start gap-3">
-                  <div className="flex-1 min-w-0">
-                    {editId === currentStory.id ? (
-                      <div className="space-y-2">
-                        <input
-                          className={`w-full px-3 py-2 border rounded-lg outline-none ${inp}`}
-                          value={editTitle}
-                          onChange={(e) => setEditTitle(e.target.value)}
-                          autoFocus
-                        />
-                        <input
-                          className={`w-full px-3 py-2 border rounded-lg outline-none text-sm ${inp}`}
-                          value={editDesc}
-                          onChange={(e) => setEditDesc(e.target.value)}
-                          placeholder="Description…"
-                        />
-                        <div className="flex gap-2">
-                          <button
-                            onClick={handleSaveEdit}
-                            className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-sm font-medium transition-colors"
-                          >
-                            Save
-                          </button>
-                          <button
-                            onClick={() => setEditId(null)}
-                            className={`px-3 py-1.5 border ${divider} rounded-lg text-sm font-medium ${muted} hover:bg-gray-700 transition-colors`}
-                          >
-                            Cancel
-                          </button>
-                        </div>
-                      </div>
-                    ) : (
-                      <>
-                        <div className={`flex items-center gap-2 text-xs ${muted} mb-1`}>
-                          <span>
-                            Story {(session.currentStoryIndex ?? 0) + 1} of{' '}
-                            {stories.length}
-                          </span>
-                          <span>·</span>
-                          <span>Round {currentRound}</span>
-                          {currentStory.finalEstimate && (
-                            <>
-                              <span>·</span>
-                              <span className="text-green-400 font-medium">
-                                Estimated: {currentStory.finalEstimate}
-                              </span>
-                            </>
-                          )}
-                        </div>
-                        <h2 className="text-xl font-bold mb-1 leading-snug">
-                          {currentStory.title}
-                        </h2>
-                        {currentStory.description && (
-                          <p className={`text-sm ${muted}`}>
-                            {currentStory.description}
-                          </p>
-                        )}
-                      </>
-                    )}
-                  </div>
-
-                  <div className="flex items-center gap-2 shrink-0">
-                    {isFacilitator && !editId && (
+          {/* Topic card */}
+          <div className={`${card} border rounded-xl p-4`}>
+            <div className="flex items-start gap-3">
+              <div className="flex-1 min-w-0">
+                {editingTopic ? (
+                  <div className="space-y-2">
+                    <input
+                      className={`w-full px-3 py-2 border rounded-lg outline-none ${inp}`}
+                      value={editTopicVal}
+                      onChange={(e) => setEditTopicVal(e.target.value)}
+                      autoFocus
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') handleSaveTopic();
+                        if (e.key === 'Escape') setEditingTopic(false);
+                      }}
+                    />
+                    <div className="flex gap-2">
                       <button
-                        onClick={() => {
-                          setEditId(currentStory.id);
-                          setEditTitle(currentStory.title);
-                          setEditDesc(currentStory.description || '');
-                        }}
-                        className={`${muted} hover:text-gray-200 transition-colors`}
-                        title="Edit story"
+                        onClick={handleSaveTopic}
+                        className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-sm font-medium transition-colors"
                       >
-                        <Edit2 size={15} />
+                        Save
                       </button>
-                    )}
-                    <button
-                      onClick={() => setShowTimer((t) => !t)}
-                      className={`transition-colors ${
-                        timerRunning
-                          ? timerWarning
-                            ? 'text-red-400'
-                            : 'text-orange-400'
-                          : muted + ' hover:text-gray-200'
-                      }`}
-                      title="Toggle timer"
-                    >
-                      <Timer size={15} />
-                    </button>
-                  </div>
-                </div>
-
-                {/* Timer */}
-                {showTimer && (
-                  <div className={`mt-3 pt-3 border-t ${divider}`}>
-                    <div className="flex items-center gap-3 flex-wrap">
-                      <div
-                        className={`text-3xl font-mono font-bold tabular-nums ${
-                          timerWarning ? 'text-red-400' : 'text-gray-300'
-                        }`}
+                      <button
+                        onClick={() => setEditingTopic(false)}
+                        className={`px-3 py-1.5 border ${divider} rounded-lg text-sm font-medium ${muted} hover:bg-gray-700 transition-colors`}
                       >
-                        {String(Math.floor(timeLeft / 60)).padStart(2, '0')}:
-                        {String(timeLeft % 60).padStart(2, '0')}
-                      </div>
-                      <div className="flex gap-2 items-center">
-                        {!timerRunning ? (
-                          <button
-                            onClick={() => {
-                              setTimerSeconds(0);
-                              setTimerRunning(true);
-                            }}
-                            className="flex items-center gap-1.5 px-3 py-1.5 bg-green-700 hover:bg-green-600 text-white rounded-lg text-sm font-medium transition-colors"
-                          >
-                            <Play size={13} />
-                            Start
-                          </button>
-                        ) : (
-                          <button
-                            onClick={() => setTimerRunning(false)}
-                            className="flex items-center gap-1.5 px-3 py-1.5 bg-red-700 hover:bg-red-600 text-white rounded-lg text-sm font-medium transition-colors"
-                          >
-                            <Square size={13} />
-                            Stop
-                          </button>
-                        )}
-                        <button
-                          onClick={resetTimer}
-                          className={`${muted} hover:text-gray-200 transition-colors`}
-                        >
-                          <RotateCcw size={14} />
-                        </button>
-                        <select
-                          value={timerLimit}
-                          onChange={(e) => {
-                            setTimerLimit(Number(e.target.value));
-                            resetTimer();
-                          }}
-                          className={`px-2 py-1.5 border rounded-lg text-sm outline-none ${inp}`}
-                        >
-                          <option value={30}>30s</option>
-                          <option value={60}>1m</option>
-                          <option value={120}>2m</option>
-                          <option value={180}>3m</option>
-                          <option value={300}>5m</option>
-                        </select>
-                      </div>
-                      <div
-                        className={`flex-1 h-1.5 rounded-full overflow-hidden ${
-                          darkMode ? 'bg-gray-700' : 'bg-gray-200'
-                        } min-w-[80px]`}
-                      >
-                        <div
-                          className={`h-full rounded-full transition-all duration-500 ${
-                            timerWarning ? 'bg-red-500' : 'bg-blue-500'
-                          }`}
-                          style={{ width: `${timerPct}%` }}
-                        />
-                      </div>
+                        Cancel
+                      </button>
                     </div>
                   </div>
+                ) : (
+                  <>
+                    <div className={`text-xs ${muted} mb-1`}>
+                      Round {round}
+                    </div>
+                    <h2 className="text-xl font-bold leading-snug">
+                      {session.topic}
+                    </h2>
+                  </>
                 )}
               </div>
 
-              {/* Voting cards (hidden after reveal) */}
-              {!revealed && (
-                <div className={`${card} border rounded-xl p-5`}>
-                  <div className={`text-sm font-medium ${muted} mb-4 flex items-center gap-2`}>
-                    Pick your estimate
-                    {myVote !== undefined && (
-                      <span className="text-blue-400">
-                        — selected:{' '}
-                        <strong className="text-white">{myVote}</strong>
-                      </span>
-                    )}
-                    <span className={`ml-auto text-xs ${muted}`}>
-                      Keys 1–{Math.min(scale.length, 9)} for shortcuts
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap gap-3 justify-center">
-                    {scale.map((val) => (
-                      <SelectCard
-                        key={val}
-                        value={val}
-                        selected={myVote === val}
-                        onClick={() => handleVote(val)}
-                      />
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {/* Facilitator controls */}
-              {isFacilitator && (
-                <div className="flex flex-wrap gap-3 items-center">
-                  {!revealed ? (
-                    <button
-                      onClick={handleReveal}
-                      className="flex items-center gap-2 px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-semibold transition-colors shadow-lg"
-                    >
-                      <Eye size={17} />
-                      Reveal Votes ({voteCount})
-                    </button>
-                  ) : (
-                    <>
-                      <button
-                        onClick={() => handleAccept(stats?.median)}
-                        className="flex items-center gap-2 px-5 py-2.5 bg-green-700 hover:bg-green-600 text-white rounded-xl font-semibold transition-colors shadow-lg"
-                      >
-                        <CheckCircle size={17} />
-                        Accept{stats?.median !== undefined ? ` ${stats.median}` : ''}
-                      </button>
-                      <button
-                        onClick={handleReVote}
-                        className="flex items-center gap-2 px-5 py-2.5 bg-orange-700 hover:bg-orange-600 text-white rounded-xl font-semibold transition-colors"
-                      >
-                        <RotateCcw size={17} />
-                        Re-vote
-                      </button>
-                    </>
-                  )}
-                  {(session.currentStoryIndex ?? 0) < stories.length - 1 && (
-                    <button
-                      onClick={() =>
-                        handleSelectStory((session.currentStoryIndex ?? 0) + 1)
-                      }
-                      className={`flex items-center gap-1.5 px-4 py-2.5 border ${divider} rounded-xl text-sm font-medium ${muted} hover:bg-gray-700/50 transition-colors ml-auto`}
-                    >
-                      Skip
-                      <ChevronRight size={16} />
-                    </button>
-                  )}
-                </div>
-              )}
-
-              {/* Results panel (after reveal) */}
-              {revealed && (
-                <div className={`${card} border rounded-xl p-5`}>
-                  {/* Header */}
-                  <div className="flex items-center gap-3 mb-5 flex-wrap">
-                    <div className="flex items-center gap-2">
-                      <BarChart2 size={16} />
-                      <span className="font-semibold">Results</span>
-                    </div>
-                    {stats && (
-                      <span
-                        className={[
-                          'px-2.5 py-0.5 rounded-full text-xs font-bold border',
-                          stats.level === 'consensus'
-                            ? 'bg-green-900/50 text-green-400 border-green-700'
-                            : stats.level === 'close'
-                            ? 'bg-yellow-900/50 text-yellow-400 border-yellow-700'
-                            : 'bg-red-900/50 text-red-400 border-red-700',
-                        ].join(' ')}
-                      >
-                        {stats.level === 'consensus'
-                          ? '✓ Consensus!'
-                          : stats.level === 'close'
-                          ? '~ Close'
-                          : '✗ Divergent'}
-                      </span>
-                    )}
-                  </div>
-
-                  {/* Vote cards */}
-                  <div className="flex flex-wrap gap-4 mb-6">
-                    {Object.entries(votes).map(([voter, vote]) => (
-                      <RevealCard
-                        key={voter}
-                        value={vote}
-                        voter={voter}
-                        outlier={isOutlier(vote, stats)}
-                        level={stats?.level}
-                        animate
-                      />
-                    ))}
-                  </div>
-
-                  {/* Stats */}
-                  {stats?.hasNumeric && (
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-4">
-                      {[
-                        { label: 'Average', value: stats.avg },
-                        { label: 'Median', value: stats.median },
-                        { label: 'Min', value: stats.min },
-                        { label: 'Max', value: stats.max },
-                      ].map(({ label, value }) => (
-                        <div
-                          key={label}
-                          className={`rounded-xl p-3 text-center ${
-                            darkMode ? 'bg-gray-700/50' : 'bg-gray-50'
-                          }`}
-                        >
-                          <div className="text-2xl font-bold">{value}</div>
-                          <div className={`text-xs ${muted} mt-0.5`}>{label}</div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  {/* Custom accept */}
-                  {isFacilitator && (
-                    <div className={`pt-4 border-t ${divider}`}>
-                      <button
-                        onClick={() => setShowCustomAccept((s) => !s)}
-                        className={`text-sm ${muted} hover:text-gray-200 transition-colors flex items-center gap-1.5 mb-3`}
-                      >
-                        <Settings size={13} />
-                        {showCustomAccept
-                          ? 'Hide custom accept'
-                          : 'Accept custom value'}
-                      </button>
-                      {showCustomAccept && (
-                        <div className="flex flex-wrap gap-2">
-                          {scale.map((val) => (
-                            <button
-                              key={val}
-                              onClick={() => handleAccept(val)}
-                              className={`px-3 py-1.5 border ${divider} rounded-lg text-sm font-medium transition-colors ${
-                                darkMode
-                                  ? 'hover:bg-blue-700 hover:border-blue-500'
-                                  : 'hover:bg-blue-50 hover:border-blue-400'
-                              }`}
-                            >
-                              {val}
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* Non-facilitator waiting state */}
-              {!isFacilitator && !revealed && myVote === undefined && (
-                <div
-                  className={`${card} border rounded-xl p-4 flex items-center gap-3 text-sm ${muted}`}
+              <div className="flex items-center gap-2 shrink-0">
+                {isFacilitator && !editingTopic && (
+                  <button
+                    onClick={() => {
+                      setEditTopicVal(session.topic);
+                      setEditingTopic(true);
+                    }}
+                    className={`${muted} hover:text-gray-200 transition-colors`}
+                    title="Edit topic"
+                  >
+                    <Edit2 size={15} />
+                  </button>
+                )}
+                <button
+                  onClick={() => setShowTimer((t) => !t)}
+                  className={`transition-colors ${
+                    timerRunning
+                      ? timerWarning
+                        ? 'text-red-400'
+                        : 'text-orange-400'
+                      : `${muted} hover:text-gray-200`
+                  }`}
+                  title="Toggle timer"
                 >
-                  <Clock size={16} />
-                  Select a card above, then wait for the facilitator to reveal
-                  votes.
+                  <Timer size={15} />
+                </button>
+              </div>
+            </div>
+
+            {/* Timer */}
+            {showTimer && (
+              <div className={`mt-3 pt-3 border-t ${divider}`}>
+                <div className="flex items-center gap-3 flex-wrap">
+                  <div
+                    className={`text-3xl font-mono font-bold tabular-nums ${
+                      timerWarning ? 'text-red-400' : 'text-gray-300'
+                    }`}
+                  >
+                    {String(Math.floor(timeLeft / 60)).padStart(2, '0')}:
+                    {String(timeLeft % 60).padStart(2, '0')}
+                  </div>
+                  <div className="flex gap-2 items-center">
+                    {!timerRunning ? (
+                      <button
+                        onClick={() => { setTimerSeconds(0); setTimerRunning(true); }}
+                        className="flex items-center gap-1.5 px-3 py-1.5 bg-green-700 hover:bg-green-600 text-white rounded-lg text-sm font-medium transition-colors"
+                      >
+                        <Play size={13} />
+                        Start
+                      </button>
+                    ) : (
+                      <button
+                        onClick={() => setTimerRunning(false)}
+                        className="flex items-center gap-1.5 px-3 py-1.5 bg-red-700 hover:bg-red-600 text-white rounded-lg text-sm font-medium transition-colors"
+                      >
+                        <Square size={13} />
+                        Stop
+                      </button>
+                    )}
+                    <button onClick={resetTimer} className={`${muted} hover:text-gray-200 transition-colors`}>
+                      <RotateCcw size={14} />
+                    </button>
+                    <select
+                      value={timerLimit}
+                      onChange={(e) => { setTimerLimit(Number(e.target.value)); resetTimer(); }}
+                      className={`px-2 py-1.5 border rounded-lg text-sm outline-none ${inp}`}
+                    >
+                      <option value={30}>30s</option>
+                      <option value={60}>1m</option>
+                      <option value={120}>2m</option>
+                      <option value={180}>3m</option>
+                      <option value={300}>5m</option>
+                    </select>
+                  </div>
+                  <div
+                    className={`flex-1 h-1.5 rounded-full overflow-hidden min-w-[80px] ${
+                      darkMode ? 'bg-gray-700' : 'bg-gray-200'
+                    }`}
+                  >
+                    <div
+                      className={`h-full rounded-full transition-all duration-500 ${
+                        timerWarning ? 'bg-red-500' : 'bg-blue-500'
+                      }`}
+                      style={{ width: `${timerPct}%` }}
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Voting cards */}
+          {!revealed && (
+            <div className={`${card} border rounded-xl p-5`}>
+              <div className={`text-sm font-medium ${muted} mb-4 flex items-center gap-2 flex-wrap`}>
+                Pick your estimate
+                {myVote !== undefined && (
+                  <span className="text-blue-400">
+                    — selected: <strong className="text-white">{myVote}</strong>
+                  </span>
+                )}
+                <span className={`ml-auto text-xs ${muted}`}>
+                  Keys 1–{Math.min(scale.length, 9)} for shortcuts
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-3 justify-center">
+                {scale.map((val) => (
+                  <SelectCard
+                    key={val}
+                    value={val}
+                    selected={myVote === val}
+                    onClick={() => handleVote(val)}
+                  />
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Facilitator controls */}
+          {isFacilitator && (
+            <div className="flex flex-wrap gap-3 items-center">
+              {!revealed ? (
+                <button
+                  onClick={handleReveal}
+                  className="flex items-center gap-2 px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-semibold transition-colors shadow-lg"
+                >
+                  <Eye size={17} />
+                  Reveal Votes ({voteCount})
+                </button>
+              ) : (
+                <button
+                  onClick={handleClearVotes}
+                  className="flex items-center gap-2 px-5 py-2.5 bg-orange-700 hover:bg-orange-600 text-white rounded-xl font-semibold transition-colors shadow-lg"
+                >
+                  <RotateCcw size={17} />
+                  Clear Votes &amp; Vote Again
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Results panel */}
+          {revealed && (
+            <div className={`${card} border rounded-xl p-5`}>
+              <div className="flex items-center gap-3 mb-5 flex-wrap">
+                <div className="flex items-center gap-2">
+                  <BarChart2 size={16} />
+                  <span className="font-semibold">Results</span>
+                </div>
+                {stats && (
+                  <span
+                    className={[
+                      'px-2.5 py-0.5 rounded-full text-xs font-bold border',
+                      stats.level === 'consensus'
+                        ? 'bg-green-900/50 text-green-400 border-green-700'
+                        : stats.level === 'close'
+                        ? 'bg-yellow-900/50 text-yellow-400 border-yellow-700'
+                        : 'bg-red-900/50 text-red-400 border-red-700',
+                    ].join(' ')}
+                  >
+                    {stats.level === 'consensus'
+                      ? '✓ Consensus!'
+                      : stats.level === 'close'
+                      ? '~ Close'
+                      : '✗ Divergent'}
+                  </span>
+                )}
+              </div>
+
+              {/* Vote cards */}
+              <div className="flex flex-wrap gap-4 mb-6">
+                {Object.entries(votes).map(([voter, vote]) => (
+                  <RevealCard
+                    key={voter}
+                    value={vote}
+                    voter={voter}
+                    outlier={isOutlier(vote, stats)}
+                    level={stats?.level}
+                  />
+                ))}
+              </div>
+
+              {/* Stats */}
+              {stats?.hasNumeric && (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                  {[
+                    { label: 'Average', value: stats.avg },
+                    { label: 'Median', value: stats.median },
+                    { label: 'Min', value: stats.min },
+                    { label: 'Max', value: stats.max },
+                  ].map(({ label, value }) => (
+                    <div
+                      key={label}
+                      className={`rounded-xl p-3 text-center ${
+                        darkMode ? 'bg-gray-700/50' : 'bg-gray-50'
+                      }`}
+                    >
+                      <div className="text-2xl font-bold">{value}</div>
+                      <div className={`text-xs ${muted} mt-0.5`}>{label}</div>
+                    </div>
+                  ))}
                 </div>
               )}
-              {!isFacilitator && !revealed && myVote !== undefined && (
-                <div
-                  className={`${card} border rounded-xl p-4 flex items-center gap-3 text-sm`}
-                >
+
+              {/* Non-facilitator waiting message */}
+              {!isFacilitator && (
+                <p className={`mt-4 text-sm ${muted}`}>
+                  Waiting for the facilitator to clear votes…
+                </p>
+              )}
+            </div>
+          )}
+
+          {/* Non-facilitator status */}
+          {!isFacilitator && !revealed && (
+            <div className={`${card} border rounded-xl p-4 flex items-center gap-3 text-sm ${muted}`}>
+              {myVote === undefined ? (
+                <>
+                  <Hash size={16} />
+                  Select a card above, then wait for the facilitator to reveal.
+                </>
+              ) : (
+                <>
                   <Check size={16} className="text-green-400" />
-                  You voted{' '}
-                  <strong className="text-blue-300">{myVote}</strong>. Waiting
-                  for others ({voteCount}/{onlineCount})…
-                </div>
+                  <span>
+                    You voted{' '}
+                    <strong className="text-blue-300">{myVote}</strong>.
+                    Waiting for others ({voteCount}/{onlineCount})…
+                  </span>
+                </>
               )}
-              {!isFacilitator && revealed && (
-                <div
-                  className={`${card} border rounded-xl p-4 flex items-center gap-3 text-sm ${muted}`}
-                >
-                  <Clock size={16} />
-                  Waiting for facilitator to accept an estimate or start a
-                  re-vote.
-                </div>
-              )}
-            </>
-          ) : (
-            <div
-              className={`${card} border rounded-xl p-10 text-center ${muted}`}
-            >
-              {isFacilitator
-                ? 'Add stories in the panel on the left to get started.'
-                : 'Waiting for the facilitator to add stories…'}
             </div>
           )}
         </main>
