@@ -637,27 +637,35 @@ export default function PlanningPoker() {
     const name = nameInput.trim();
     if (!name) return;
 
-    // If joining via invite link, ensure we have the latest room data before proceeding
+    // If joining via invite link, pull fresh room state so we see the session
+    // immediately without relying on the earlier (possibly incomplete) background pull.
+    let freshSession = null;
     if (roomIdRef.current && cloudEnabled()) {
-      setLoadingRoom(true);
       try {
         const data = await cloudPull(roomIdRef.current);
-        if (data) applyRoomData(data);
-      } catch (_) { /* ignore */ } finally {
-        setLoadingRoom(false);
-      }
+        if (data) {
+          applyRoomData(data);
+          freshSession = data.session ?? null;
+        }
+      } catch (_) { /* ignore — fall back to localStorage */ }
     }
 
-    const sess = store.get(KEYS.SESSION);
+    // Fall back to whatever is already in localStorage
+    const sess = freshSession ?? store.get(KEYS.SESSION);
     if (sess) {
       const list = sess.participants || [];
       if (!list.includes(name)) {
-        store.set(KEYS.SESSION, { ...sess, participants: [...list, name] });
+        const updated = { ...sess, participants: [...list, name] };
+        store.set(KEYS.SESSION, updated);
+        freshSession = updated;
+      } else {
+        freshSession = sess;
       }
     }
 
     store.set(KEYS.heartbeat(name), Date.now());
-    loadState();
+    // Directly update React state — don't go through localStorage round-trip
+    if (freshSession) setSession(freshSession);
     setUserName(name);
   };
 
@@ -1049,7 +1057,10 @@ export default function PlanningPoker() {
             onClick={async () => {
               if (roomId && cloudEnabled()) {
                 const data = await cloudPull(roomId);
-                if (data) applyRoomData(data);
+                if (data) {
+                  applyRoomData(data);
+                  if (data.session) { setSession(data.session); }
+                }
               }
               loadState();
               showToast('Checking for sessions…');
